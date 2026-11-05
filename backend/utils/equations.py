@@ -360,6 +360,15 @@ _LATEX_SYMBOL_MAP = {
     'ν': r'\nu', 'ξ': r'\xi', 'π': r'\pi', 'ρ': r'\rho', 'ς': r'\varsigma',
     'σ': r'\sigma', 'τ': r'\tau', 'υ': r'\upsilon', 'φ': r'\phi',
     'χ': r'\chi', 'ψ': r'\psi', 'ω': r'\omega',
+    # Variant/symbol forms Word and PDF-sourced text use interchangeably
+    # with the letters above (e.g. ϑ for "theta" in a rate equation)
+    'ϑ': r'\vartheta', 'ϕ': r'\phi', 'ϖ': r'\varpi', 'ϱ': r'\varrho',
+    'ϵ': r'\epsilon', 'ϰ': r'\kappa', 'ϒ': r'\Upsilon',
+    # Lookalike codepoints from other Unicode blocks: "∆" (U+2206 INCREMENT)
+    # is what Word's symbol picker / many fonts emit for a delta, and
+    # U+2126 OHM SIGN for omega — visually identical to the Greek letters
+    # above, so without these they matched nothing and were silently lost.
+    '\u2206': r'\Delta', '\u2126': r'\Omega',
     # Greek uppercase (only the glyphs that differ from Latin letters)
     'Γ': r'\Gamma', 'Δ': r'\Delta', 'Θ': r'\Theta', 'Λ': r'\Lambda',
     'Ξ': r'\Xi', 'Π': r'\Pi', 'Σ': r'\Sigma', 'Υ': r'\Upsilon',
@@ -430,6 +439,61 @@ def _latex_symbols(text: str) -> str:
     """Apply the Unicode→LaTeX macro table character by character."""
     text = _normalize_math_alphanumerics(text)
     return ''.join(_LATEX_SYMBOL_MAP.get(c, _LATEX_ASCII_ESCAPES.get(c, c)) for c in text)
+
+
+# Symbols that only matter as a last-resort rescue for equation LaTeX that
+# didn't come from our own OMML converter (e.g. a formula the author typed
+# as $...$ with raw Unicode in it). Kept out of _LATEX_SYMBOL_MAP so prose
+# isn't suddenly wrapped around characters like the minus sign.
+_LATEX_RESCUE_EXTRA = {
+    '\u2212': '-', '\u22c5': r'\cdot', '\u2217': '*', '\u223c': r'\sim',
+    '\u2245': r'\cong', '\u2282': r'\subset', '\u2283': r'\supset',
+    '\u222a': r'\cup', '\u2229': r'\cap', '\u2192': r'\rightarrow',
+    '\u2032': "'", '\u2033': "''", '\u00a0': ' ', '\u2009': ' ',
+    '\u200a': ' ', '\u2002': ' ', '\u2003': ' ',
+    # Greek capitals that are just Latin letters
+    'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Ζ': 'Z', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
+    'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'ο': 'o',
+}
+
+
+def sanitize_latex_math(latex: str) -> str:
+    """Make a LaTeX math string safe for pdflatex by replacing any leftover
+    non-ASCII character: with its macro (a trailing space keeps it from
+    fusing with the next letter), wrapped in $...$ when it sits inside a
+    \\text{...} group where math macros aren't valid; characters with no
+    known mapping fall back to a plain-ASCII form or are dropped, rather than
+    failing the whole export with "Unicode character … not set up for use
+    with LaTeX"."""
+    if not latex or latex.isascii():
+        return latex
+    latex = _normalize_math_alphanumerics(latex)
+    out = []
+    stack = []          # one bool per open "{": True if it opened \text{
+    for i, ch in enumerate(latex):
+        if ch == '{':
+            stack.append(latex.endswith('\\text', 0, i) or latex.endswith('\\mathrm', 0, i)
+                         or latex.endswith('\\textrm', 0, i))
+        elif ch == '}' and stack:
+            stack.pop()
+        if ord(ch) < 128:
+            out.append(ch)
+            continue
+        macro = _LATEX_SYMBOL_MAP.get(ch)
+        if macro is None:
+            macro = _LATEX_RESCUE_EXTRA.get(ch)
+        if macro is None:
+            decomposed = unicodedata.normalize('NFKD', ch)
+            macro = ''.join(c for c in decomposed if c.isascii())
+        if not macro:
+            continue
+        if any(stack) and macro.startswith('\\'):
+            out.append(f'${macro}$')
+        elif macro.startswith('\\'):
+            out.append(macro + ' ')
+        else:
+            out.append(macro)
+    return ''.join(out)
 
 
 def _latex_escape_text(text: str) -> str:
@@ -618,7 +682,7 @@ def omml_to_latex(omml_str: str) -> str:
             # Default: join any unrecognised container's children
             return join_children(elem)
 
-        return convert(omml).strip()
+        return sanitize_latex_math(convert(omml).strip())
 
     except Exception as e:
         print(f"Warning: OMML to LaTeX conversion failed: {e}")

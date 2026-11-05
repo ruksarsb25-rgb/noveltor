@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 from typing import Dict, List, Any
 
-from utils.equations import _LATEX_SYMBOL_MAP, _normalize_math_alphanumerics
+from utils.equations import _LATEX_SYMBOL_MAP, _normalize_math_alphanumerics, sanitize_latex_math
 
 # HTML tags the rest of the app uses for inline formatting: <sub>/<sup> from
 # the DOCX parser (chemical formulas, citation numbers), <strong>/<em> from
@@ -525,11 +525,15 @@ class LaTeXGenerator:
                 # "latex" field (e.g. a draft resumed from localStorage).
                 block_latex = block.get("latex", "")
                 if block_latex:
+                    # Author-typed $...$ math (and any prefix/suffix text
+                    # folded in around an OMML equation) can still carry raw
+                    # Unicode — e.g. "ϑ" — that pdflatex can't compile.
+                    block_latex = sanitize_latex_math(block_latex)
                     latex += f"\\[\n{block_latex}\n\\]\n\n"
                 else:
                     eq_text = block.get("text", "")
                     if eq_text:
-                        latex_eq = equation_to_latex(eq_text)
+                        latex_eq = sanitize_latex_math(equation_to_latex(eq_text))
                         latex += f"\\[\n{latex_eq}\n\\]\n\n"
                 prev_caption_norm = None
 
