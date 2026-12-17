@@ -38,7 +38,7 @@ _AFFIL_LINE_RE = re.compile(r'^(?:[¹²³⁴⁵⁶⁷⁸⁹⁰]+|\d{1,2})\s?[A-Z
 
 # Heading / structure detection
 # Numbered heading: "1. Introduction", "2.1 Chemicals", "3.2.1 Sub" — must start capital after number
-_NUMBERED_HEADING_RE = re.compile(r'^(\d+)([\.\d]*?)\.?\s+([A-Z])')
+_NUMBERED_HEADING_RE = re.compile(r'^(\d+)([\.\d]*?)\.?\s+([A-Z¹²³⁴⁵⁶⁷⁸⁹⁰])')
 _ABSTRACT_RE = re.compile(r'^abstract\b', re.IGNORECASE)
 _KEYWORDS_RE = re.compile(r'^key\s*words?\s*[:\-]', re.IGNORECASE)
 # "References", "5. References", "5 References" — at end of heading
@@ -366,6 +366,9 @@ def parse_docx(file_path: str) -> dict:
     }
 
 
+_SUPERSCRIPT_CHARS = "¹²³⁴⁵⁶⁷⁸⁹⁰"
+
+
 def _classify_heading(text: str, style: str, is_bold: bool = False) -> str | None:
     """
     Return 'h1', 'h2', 'h3', or None.
@@ -404,13 +407,154 @@ def _classify_heading(text: str, style: str, is_bold: bool = False) -> str | Non
         words = text.split()
         if (
             len(words) <= 10                        # short — heading-like
-            and text[0].isupper()                   # starts with capital
+            and (text[0].isupper() or text[0] in _SUPERSCRIPT_CHARS)  # capital, or isotope-style "¹H NMR …"
             and not re.search(r'\.\s+[A-Z]', text) # no "sentence. Next" pattern
             and not text.endswith(".")              # not a full sentence
         ):
             return "h2"
 
     return None
+
+
+def _roman(n: int, upper: bool) -> str:
+    vals = [(1000, 'm'), (900, 'cm'), (500, 'd'), (400, 'cd'), (100, 'c'), (90, 'xc'),
+            (50, 'l'), (40, 'xl'), (10, 'x'), (9, 'ix'), (5, 'v'), (4, 'iv'), (1, 'i')]
+    out = ''
+    for v, sym in vals:
+        while n >= v:
+            out += sym
+            n -= v
+    return out.upper() if upper else out
+
+
+def _format_list_number(n: int, fmt: str):
+    """One list counter in Word's numFmt. None for formats that print no
+    number (bullets etc.)."""
+    if fmt in ("bullet", "none"):
+        return None
+    if fmt == "lowerLetter":
+        return chr(ord('a') + (n - 1) % 26) * (1 + (n - 1) // 26)
+    if fmt == "upperLetter":
+        return chr(ord('A') + (n - 1) % 26) * (1 + (n - 1) // 26)
+    if fmt in ("lowerRoman", "upperRoman"):
+        return _roman(n, fmt == "upperRoman")
+    if fmt == "decimalZero":
+        return f"{n:02d}"
+    return str(n)
+
+
+def _compute_auto_numbers(doc) -> dict:
+    """Map each auto-numbered body paragraph element -> the label Word
+    prints for it ("1.", "2.1.", "3.1.1.").
+
+    Word's automatic list numbering (w:numPr, directly on the paragraph or
+    inherited from its style) never appears in the paragraph's text runs, so
+    python-docx's paragraph.text — and with it every heading — silently
+    loses "1. Introduction"'s "1.". This replays the numbering definitions
+    (numbering.xml) over the document in order, the way Word does: a counter
+    per level, deeper levels restart when a shallower one advances, and a
+    level that is skipped (a level-3 heading directly under a level-1) shows
+    its start value, exactly as Word/LibreOffice render it."""
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        numbering = doc.part.numbering_part.element
+    except Exception:
+        return {}
+
+    def val(el, tag):
+        child = el.find(W + tag) if el is not None else None
+        return child.get(W + "val") if child is not None else None
+
+    abstracts = {}
+    for a in numbering.findall(W + "abstractNum"):
+        levels = {}
+        for lvl in a.findall(W + "lvl"):
+            levels[int(lvl.get(W + "ilvl"))] = {
+                "start": int(val(lvl, "start") or 1),
+                "fmt": val(lvl, "numFmt") or "decimal",
+                "text": val(lvl, "lvlText") or "",
+            }
+        abstracts[a.get(W + "abstractNumId")] = levels
+
+    nums = {}
+    for n in numbering.findall(W + "num"):
+        abs_id = val(n, "abstractNumId")
+        overrides = {}
+        for ov in n.findall(W + "lvlOverride"):
+            so = ov.find(W + "startOverride")
+            if so is not None:
+                overrides[int(ov.get(W + "ilvl"))] = int(so.get(W + "val"))
+        nums[n.get(W + "numId")] = (abs_id, overrides)
+
+    def numpr_of(ppr):
+        if ppr is None:
+            return None, None
+        np_ = ppr.find(W + "numPr")
+        if np_ is None:
+            return None, None
+        il, ni = val(np_, "ilvl"), val(np_, "numId")
+        return (int(il) if il is not None else None), ni
+
+    def style_numpr(style_id):
+        seen = set()
+        while style_id and style_id not in seen:
+            seen.add(style_id)
+            try:
+                st = doc.styles.element.xpath(f'w:style[@w:styleId="{style_id}"]')[0]
+            except Exception:
+                return None, None
+            il, ni = numpr_of(st.find(W + "pPr"))
+            if ni is not None:
+                return il, ni
+            style_id = val(st, "basedOn")
+        return None, None
+
+    counters = {}   # state key -> {ilvl: current value}
+    labels = {}
+    for p_el in doc.element.body.iter(W + "p"):
+        ppr = p_el.find(W + "pPr")
+        ilvl, num_id = numpr_of(ppr)
+        if num_id is None:
+            s_il, s_ni = style_numpr(val(ppr, "pStyle"))
+            num_id = s_ni
+            ilvl = ilvl if ilvl is not None else s_il
+        if num_id is None or num_id == "0" or num_id not in nums:
+            continue
+        ilvl = ilvl or 0
+        abs_id, overrides = nums[num_id]
+        levels = abstracts.get(abs_id)
+        if not levels or ilvl not in levels:
+            continue
+
+        key = num_id if overrides else abs_id
+        state = counters.setdefault(key, {})
+
+        def start_of(l):
+            return overrides.get(l, levels.get(l, {}).get("start", 1))
+
+        # A skipped shallower level counts as used once, at its start value.
+        for l in range(ilvl):
+            if l in levels and l not in state:
+                state[l] = start_of(l)
+        state[ilvl] = state[ilvl] + 1 if ilvl in state else start_of(ilvl)
+        for l in [k for k in state if k > ilvl]:
+            del state[l]
+
+        text = levels[ilvl]["text"]
+        if levels[ilvl]["fmt"] in ("bullet", "none") or not text:
+            continue
+
+        def fill(m):
+            l = int(m.group(1)) - 1
+            lv = levels.get(l)
+            if lv is None:
+                return ""
+            return _format_list_number(state.get(l, start_of(l)), lv["fmt"]) or ""
+
+        label = re.sub(r"%(\d)", fill, text).strip()
+        if label:
+            labels[p_el] = label
+    return labels
 
 
 def _extract_structure(doc, state: dict, fig_captions: dict = None, orphan_fig_captions: dict = None):
@@ -428,6 +572,7 @@ def _extract_structure(doc, state: dict, fig_captions: dict = None, orphan_fig_c
     phase = "pre_title"
     current_section = None
     authors_raw_lines = []
+    auto_numbers = _compute_auto_numbers(doc)
 
     body_children = list(doc.element.body)
     body_len  = len(body_children)
@@ -482,6 +627,16 @@ def _extract_structure(doc, state: dict, fig_captions: dict = None, orphan_fig_c
         if text:
             last_nonempty_text = text
         is_bold = all(run.bold for run in p.runs if run.text.strip()) and bool(p.runs)
+        # Word's automatic list numbering ("1.", "2.1.") isn't part of the
+        # paragraph's text — restore it on headings so section numbers
+        # survive exactly as the author sees them in Word, and so numbered-
+        # heading detection can tell sections from subsections.
+        num_prefix = ""
+        auto_label = auto_numbers.get(p._p)
+        if (auto_label and text and not re.match(r'^\d', text)
+                and _classify_heading(text, style_name, is_bold=is_bold)):
+            num_prefix = auto_label + " "
+            text = num_prefix + text
         is_list = "list" in style_name.lower()
         font_size = None
         for run in p.runs:
@@ -777,11 +932,11 @@ def _extract_structure(doc, state: dict, fig_captions: dict = None, orphan_fig_c
             if heading_level in ("h1", "h2"):
                 if current_section:
                     state["sections"].append(current_section)
-                current_section = _new_section(_para_text_with_fmt(p), _guess_section_type(text))
+                current_section = _new_section(num_prefix + _para_text_with_fmt(p).lstrip(), _guess_section_type(text))
             elif heading_level == "h3":
                 if current_section is None:
                     current_section = _new_section("", "Other")
-                current_section["subsections"].append({"heading": _para_text_with_fmt(p), "content": []})
+                current_section["subsections"].append({"heading": num_prefix + _para_text_with_fmt(p).lstrip(), "content": []})
             else:
                 if current_section is None:
                     current_section = _new_section("", "Other")
