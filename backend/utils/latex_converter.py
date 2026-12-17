@@ -52,7 +52,13 @@ def _citify_marker(text: str) -> str:
         if not nums:
             return m.group(0)
         return '<cite>' + ','.join(str(n) for n in nums) + '</cite>'
-    return _CITE_RE.sub(replace_bracket, text)
+    text = _CITE_RE.sub(replace_bracket, text)
+    # "[2], [3], [4]" / "[3] [9]" -> one superscript group "2,3,4" / "3,9":
+    # adjacent markers merge (whatever comma/space sat between them), and a
+    # citation attaches directly to the word it follows, the way a
+    # superscript reference is normally typeset.
+    text = re.sub(r'</cite>[,;\s]*<cite>', ',', text)
+    return re.sub(r'\s+(<cite>)', r'\1', text)
 
 # inputenc's utf8 table reliably covers Latin-1 Supplement (À-ÿ) and, in
 # modern TeX Live, Latin Extended-A (Ā-ſ, e.g. ă, ş, ț) too — confirmed
@@ -320,7 +326,7 @@ class LaTeXGenerator:
         text = _STRONG_TAG_RE.sub(lambda m: r'\textbf{' + m.group(1) + '}', text)
         text = _EM_TAG_RE.sub(lambda m: r'\textit{' + m.group(1) + '}', text)
         text = _CITE_TAG_RE.sub(
-            lambda m: '[' + ','.join(f'\\hyperref[cite:{n}]{{{n}}}' for n in m.group(1).split(',')) + ']',
+            lambda m: '\\textsuperscript{' + ','.join(f'\\hyperref[cite:{n}]{{{n}}}' for n in m.group(1).split(',')) + '}',
             text,
         )
 
