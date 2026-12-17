@@ -3,7 +3,6 @@ JATS XML generator — NISO Z39.96, Publishing DTD v1.3.
 Structure matched to the Data.xml reference used by the NFP website renderer.
 """
 from xml.etree.ElementTree import Element, SubElement, tostring, fromstring, register_namespace
-from xml.dom import minidom
 import re
 
 # Without this, ElementTree has no idea the root's xmlns:mml="..." attribute
@@ -101,8 +100,7 @@ def generate_jats(data: dict) -> str:
     back = SubElement(root, "back")
     _build_back(back, data)
 
-    raw    = tostring(root, encoding="unicode", xml_declaration=False)
-    pretty = _prettify(raw)
+    pretty = _prettify(root)
 
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -608,6 +606,10 @@ def _text(el: Element, value: str) -> Element:
 
 # Citation marker pattern: [1], [1,2], [1, 2, 3], [1-3], [1–5]
 _CITE_RE = re.compile(r'\[(\d[\d,;\s–—\-]*\d|\d)\]')
+# A citation marker, then only comma/semicolon/space, then another marker.
+_CITE_GAP_RE = re.compile(
+    r'(\[(?:\d[\d,;\s–—\-]*\d|\d)\])[,;\s]+(?=\[(?:\d[\d,;\s–—\-]*\d|\d)\])'
+)
 
 
 _BOLD_RE   = re.compile(r'<(/?)strong>', re.IGNORECASE)
@@ -648,6 +650,12 @@ def _mixed(el: Element, text: str) -> Element:
             for n in nums
         )
 
+    # Adjacent citations ("[3], [9], [10]" / "[3] [9]") render as one
+    # unbroken run of reference links — the ", " / " " between them is
+    # dropped, the way "[4,5]" (which expands to two touching xrefs) already
+    # reads. Must run before the substitution, while the markers are still
+    # plain text.
+    text = _CITE_GAP_RE.sub(r'\1', text)
     marked = _CITE_RE.sub(_cite_to_xref, text)
 
     # 3. Ensure any bare & not already an entity is escaped for XML parsing
@@ -666,13 +674,38 @@ def _mixed(el: Element, text: str) -> Element:
     return el
 
 
-def _prettify(xml_str: str) -> str:
-    try:
-        dom   = minidom.parseString(f"<root>{xml_str}</root>")
-        inner = dom.documentElement
-        lines = [child.toprettyxml(indent="  ") for child in inner.childNodes]
-        pretty = "\n".join(lines)
-        pretty = re.sub(r"\n\s*\n", "\n", pretty)
-        return pretty
-    except Exception:
-        return xml_str
+# Elements whose children are inline markup mixed with text. Whitespace
+# inserted between or inside them is real content in the rendered article
+# (it is what turned "[3], [9]" into "[3] , [9] ,"), so they and everything
+# under them are serialized exactly as built, never re-indented.
+_INLINE_PARENTS = {
+    "p", "title", "label", "article-title", "source", "td", "th", "kwd",
+    "mixed-citation", "surname", "given-names", "collab", "attrib",
+    "bold", "italic", "sub", "sup", "xref", "ext-link", "underline",
+    "monospace", "sc", "named-content", "comment", "aff", "addr-line",
+    "institution", "email", "abstract-title",
+}
+
+
+def _indent(el: Element, level: int = 0) -> None:
+    """Pretty-print an element tree in place, indenting only containers that
+    hold nothing but child elements."""
+    children = list(el)
+    if not children:
+        return
+    tag = el.tag.split('}')[-1]
+    if (tag in _INLINE_PARENTS
+            or (el.text and el.text.strip())
+            or any(c.tail and c.tail.strip() for c in children)):
+        return
+    pad = "\n" + "  " * (level + 1)
+    el.text = pad
+    for c in children:
+        _indent(c, level + 1)
+        c.tail = pad
+    children[-1].tail = "\n" + "  " * level
+
+
+def _prettify(root: Element) -> str:
+    _indent(root)
+    return tostring(root, encoding="unicode", xml_declaration=False)
