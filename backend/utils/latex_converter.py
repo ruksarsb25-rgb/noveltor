@@ -321,8 +321,11 @@ class LaTeXGenerator:
         #    the DOCX parser, <strong>/<em> from the Bold/Italic toolbar —
         #    to real LaTeX. Content is already escaped from step 1, so this
         #    is just wrapping, not touching characters that need escaping.
-        text = _SUB_TAG_RE.sub(lambda m: '$_{' + m.group(1) + '}$', text)
-        text = _SUP_TAG_RE.sub(lambda m: '$^{' + m.group(1) + '}$', text)
+        # An en dash typed as a minus sign ("cm<sup>–1</sup>") must become a
+        # single "-" here: the text-mode "--" used further down prints as two
+        # minus signs inside math.
+        text = _SUB_TAG_RE.sub(lambda m: '$_{' + m.group(1).replace('–', '-') + '}$', text)
+        text = _SUP_TAG_RE.sub(lambda m: '$^{' + m.group(1).replace('–', '-') + '}$', text)
         text = _STRONG_TAG_RE.sub(lambda m: r'\textbf{' + m.group(1) + '}', text)
         text = _EM_TAG_RE.sub(lambda m: r'\textit{' + m.group(1) + '}', text)
         text = _CITE_TAG_RE.sub(
@@ -337,7 +340,7 @@ class LaTeXGenerator:
         text = _SUP_RUN_RE.sub(lambda m: '$^{' + ''.join(_SUP_MAP[c] for c in m.group()) + '}$', text)
 
         # 4. Dashes — LaTeX's own text-mode ligatures
-        text = text.replace('—', '---').replace('–', '--')
+        text = text.replace('—', '---').replace('–', '--').replace('\u2010', '-').replace('\u2011', '-')
 
         # 5. Greek letters / math operators appearing in plain prose (e.g.
         #    "λ - wavelength of Cu Kα radiation") — wrap each individually
@@ -633,8 +636,14 @@ class LaTeXGenerator:
 
         # Rows
         for row in rows:
-            latex += " & ".join(self.escape_latex(str(cell)) for cell in row)
-            latex += " \\\\\n"
+            line = " & ".join(self.escape_latex(str(cell)) for cell in row)
+            # The previous row's "\\" looks ahead past the newline for an
+            # optional "[length]" or "*", so a row whose first cell is e.g.
+            # "[Co(L1)2(H2O)]" is read as \\[Co...] and the compile dies with
+            # "Missing number". An empty group ends that lookahead.
+            if line.lstrip().startswith(("[", "*")):
+                line = "{}" + line
+            latex += line + " \\\\\n"
 
         latex += "\\end{xltabular}\n\n"
         return latex
